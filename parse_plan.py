@@ -1,39 +1,63 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 import re
 from bs4 import BeautifulSoup
 
+DATE_HEADER_RE = re.compile(r"(\d{1,2}\.\d{1,2}\.\d{4}\s+[A-Za-zäöüÄÖÜ]+)")
+
+def _matches_grade(target_grade, klasse_upper):
+    if not target_grade:
+        return True
+    tokens = [t.strip() for t in re.split(r"[,;\s/]+", klasse_upper) if t.strip()]
+    for tok in tokens:
+        if tok == target_grade or tok.startswith(target_grade + "_"):
+            return True
+    return bool(re.search(r"(?<![A-Z0-9])" + re.escape(target_grade) + r"(?![A-Z0-9])", klasse_upper))
+
+def _is_entfall(fach, vertreter, raum, info_text):
+    text_low = (info_text or "").lower()
+    fach_low = (fach or "").lower()
+    vertr_low = (vertreter or "").lower()
+
+    if "entfall" in text_low or "fällt aus" in text_low or "entfall" in fach_low or "entfall" in vertr_low:
+        return True
+    if any(k in text_low for k in ("klausur", "findet statt", "aufgabe", "eigenverantwortlich", "mebis", "studierzeit")):
+        return False
+    if vertreter == "---" and (raum in ("", "---") or fach in ("", "---")):
+        return True
+    return False
+
 def parse_html(html_content, config):
     soup = BeautifulSoup(html_content, "html.parser")
     target_grade = config.get("grade", "").upper().strip()
-    my_courses = [c.upper().strip() for c in config.get("my_courses", [])]
+    my_courses = [c.upper().strip() for c in config.get("my_courses", []) if c.strip()]
     include_grade_wide = config.get("include_grade_wide_announcements", True)
 
     results = []
 
-    # Suche Abschnitte für die Tage (h2 oder Datum-Divs)
-    # Typo3 Container suchen
-    # Die Tabellen 2 und 4 sind die Haupttabellen
-    tables = soup.find_all("table", class_="contenttable")
-    
-    # Finde Datums-Header
-    date_divs = []
-    for div in soup.find_all(["div", "p"]):
-        txt = div.get_text(strip=True)
-        m = re.match(r"(\d{1,2}\.\d{1,2}\.\d{4}\s+[A-Za-zäöüÄÖÜ]+)", txt)
-        if m and m.group(1) not in date_divs:
-            date_divs.append(m.group(1))
-
-    # Zuordnung: Für jeden Tag gibt es meist 2 Tabellen (Nachrichten + Vertretungen)
-    # Vertretungs-Tabellen haben den Header 'Klasse(n)'
+    # Datumsheader und Vertretungstabellen in Dokumentreihenfolge zuordnen
+    current_date = None
+    table_dates = []
     vplan_tables = []
-    for t in tables:
-        th_texts = [th.get_text(strip=True) for th in t.find_all("th")]
-        if any("Klasse" in th for th in th_texts):
-            vplan_tables.append(t)
+
+    for el in soup.find_all(["div", "p", "h1", "h2", "h3", "h4", "table"]):
+        if el.name == "table":
+            classes = el.get("class") or []
+            if "contenttable" in classes:
+                th_texts = [th.get_text(strip=True) for th in el.find_all("th")]
+                if any("Klasse" in th for th in th_texts):
+                    vplan_tables.append(el)
+                    table_dates.append(current_date)
+        else:
+            if not el.find("table"):
+                txt = el.get_text(strip=True)
+                m = DATE_HEADER_RE.match(txt)
+                if m:
+                    current_date = m.group(1)
 
     for idx, table in enumerate(vplan_tables):
-        day_date = date_divs[idx] if idx < len(date_divs) else f"Tag {idx+1}"
+        day_date = table_dates[idx] or f"Tag {idx+1}"
         
         rows = table.find_all("tr")
         if not rows:
@@ -62,16 +86,7 @@ def parse_html(html_content, config):
             # Filterung:
             # 1. Passt die Klasse / Stufe?
             klasse_upper = klasse.upper()
-            
-            matches_grade = False
-            if target_grade:
-                # z.B. "Q13" in "Q13" oder "10C" in "10C_FL"
-                if target_grade in klasse_upper:
-                    matches_grade = True
-            else:
-                matches_grade = True # wenn keine Stufe gewählt, alles nehmen
-
-            if not matches_grade:
+            if not _matches_grade(target_grade, klasse_upper):
                 continue
 
             # 2. Oberstufe / Kurskürzel-Filter
@@ -82,15 +97,14 @@ def parse_html(html_content, config):
                 # Prüfen, ob eines der Kürzel in Fach, (Fach) oder Text vorkommt
                 search_pool = f"{fach.upper()} {orig_fach.upper()} {info_text.upper()}"
                 for course in my_courses:
-                    # Wortgrenzen oder direkter Match (z.B. 2F2 in 2F2)
-                    if re.search(r'\b' + re.escape(course) + r'\b', search_pool) or course in orig_fach.upper() or course in fach.upper():
+                    if re.search(r"(?<![A-Z0-9])" + re.escape(course) + r"(?![A-Z0-9])", search_pool):
                         is_relevant = True
                         matched_course = course
                         break
                 
                 # Wenn kein spezieller Kurs matcht, aber es eine stufenweite Ankündigung ist
                 if not is_relevant and include_grade_wide:
-                    if not orig_fach and not fach:
+                    if not orig_fach and not fach and not info_text:
                         is_relevant = True
                         matched_course = "Stufe"
             else:
@@ -98,7 +112,8 @@ def parse_html(html_content, config):
                 is_relevant = True
 
             if is_relevant:
-                is_entfall = (vertreter == "---" or raum == "---" or "entfall" in info_text.lower())
+                is_entfall = _is_entfall(fach, vertreter, raum, info_text)
+                text_hash = hashlib.sha1(info_text.encode("utf-8")).hexdigest()[:6] if info_text else ""
                 results.append({
                     "date": day_date,
                     "stunde": stunde,
@@ -111,7 +126,7 @@ def parse_html(html_content, config):
                     "raum": raum,
                     "text": info_text,
                     "entfall": is_entfall,
-                    "id": f"{day_date}_{stunde}_{klasse}_{orig_fach}_{fach}_{vertreter}_{raum}"
+                    "id": f"{day_date}_{stunde}_{klasse}_{orig_fach}_{fach}_{vertreter}_{raum}_{is_entfall}_{text_hash}"
                 })
 
     return results
