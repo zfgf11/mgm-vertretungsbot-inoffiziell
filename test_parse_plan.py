@@ -8,6 +8,7 @@ SAMPLE_HTML = """
   <table class="contenttable">
     <tr><th>Nachrichten zum Tag</th></tr>
     <tr><td>Keine Vertretungen</td></tr>
+    <tr><td>Vorzeitiges Unterrichtsende nach der 5. Stunde für alle Klassen</td></tr>
   </table>
 
   <div class="date-header">15.12.2026 Dienstag</div>
@@ -45,13 +46,18 @@ class TestParsePlan(unittest.TestCase):
             "include_grade_wide_announcements": True,
         }
         entries = parse_plan.parse_html(SAMPLE_HTML, config)
-        self.assertEqual(len(entries), 3)
-        self.assertTrue(all(e["date"] == "15.12.2026 Dienstag" for e in entries))
+        self.assertEqual(len(entries), 4)
+        self.assertTrue(entries[0]["is_announcement"])
+        self.assertEqual(entries[0]["date"], "14.12.2026 Montag")
+        self.assertIn("Vorzeitiges Unterrichtsende", entries[0]["text"])
 
-        self.assertFalse(entries[0]["entfall"])
-        self.assertEqual(entries[0]["kurs"], "2D5")
-        self.assertFalse(entries[1]["entfall"])
-        self.assertTrue(entries[2]["entfall"])
+        vplan_entries = [e for e in entries if not e.get("is_announcement")]
+        self.assertTrue(all(e["date"] == "15.12.2026 Dienstag" for e in vplan_entries))
+
+        self.assertFalse(vplan_entries[0]["entfall"])
+        self.assertEqual(vplan_entries[0]["kurs"], "2D5")
+        self.assertFalse(vplan_entries[1]["entfall"])
+        self.assertTrue(vplan_entries[2]["entfall"])
 
 
 if __name__ == "__main__":

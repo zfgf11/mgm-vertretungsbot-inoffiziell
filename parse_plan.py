@@ -5,15 +5,26 @@ import re
 from bs4 import BeautifulSoup
 
 DATE_HEADER_RE = re.compile(r"(\d{1,2}\.\d{1,2}\.\d{4}\s+[A-Za-zäöüÄÖÜ]+)")
+ANNOUNCEMENT_KEYWORDS = (
+    "unterrichtsende", "vorzeitig", "unterrichtsschluss", "hitzefrei",
+    "schulfrei", "nachmittagsunterricht", "entfällt", "entfall", "fällt aus",
+    "ausfall", "unwetter", "sturm", "streik", "alle klassen", "gesamte schule",
+    "oberstufe", "wichtige", "achtung"
+)
 
 def _matches_grade(target_grade, klasse_upper):
     if not target_grade:
         return True
-    tokens = [t.strip() for t in re.split(r"[,;\s/]+", klasse_upper) if t.strip()]
+    entry_upper = (klasse_upper or "").upper().strip()
+    if entry_upper in ("", "ALLE", "ALLE KLASSEN", "GESAMTE SCHULE", "SCHULE"):
+        return True
+    if re.search(r"\b5\s*[-–]\s*(?:13|Q13)\b", entry_upper):
+        return True
+    tokens = [t.strip() for t in re.split(r"[,;\s/]+", entry_upper) if t.strip()]
     for tok in tokens:
         if tok == target_grade or tok.startswith(target_grade + "_"):
             return True
-    return bool(re.search(r"(?<![A-Z0-9])" + re.escape(target_grade) + r"(?![A-Z0-9])", klasse_upper))
+    return bool(re.search(r"(?<![A-Z0-9])" + re.escape(target_grade) + r"(?![A-Z0-9])", entry_upper))
 
 def _is_entfall(fach, vertreter, raum, info_text):
     text_low = (info_text or "").lower()
@@ -36,10 +47,10 @@ def parse_html(html_content, config):
 
     results = []
 
-    # Datumsheader und Vertretungstabellen in Dokumentreihenfolge zuordnen
+    # Datumsheader und Tabellen in Dokumentreihenfolge zuordnen
     current_date = None
-    table_dates = []
     vplan_tables = []
+    info_tables = []
 
     for el in soup.find_all(["div", "p", "h1", "h2", "h3", "h4", "table"]):
         if el.name == "table":
@@ -47,8 +58,9 @@ def parse_html(html_content, config):
             if "contenttable" in classes:
                 th_texts = [th.get_text(strip=True) for th in el.find_all("th")]
                 if any("Klasse" in th for th in th_texts):
-                    vplan_tables.append(el)
-                    table_dates.append(current_date)
+                    vplan_tables.append((el, current_date))
+                else:
+                    info_tables.append((el, current_date))
         else:
             if not el.find("table"):
                 txt = el.get_text(strip=True)
@@ -56,8 +68,41 @@ def parse_html(html_content, config):
                 if m:
                     current_date = m.group(1)
 
-    for idx, table in enumerate(vplan_tables):
-        day_date = table_dates[idx] or f"Tag {idx+1}"
+    for idx, (table, tbl_date) in enumerate(info_tables):
+        day_date = tbl_date or f"Tag {idx+1}"
+        for row in table.find_all("tr"):
+            if row.find("th") and not row.find("td"):
+                continue
+            cells = [c.get_text(" ", strip=True) for c in row.find_all(["td", "th"])]
+            text = " — ".join(c for c in cells if c and c != "---").strip()
+            if not text:
+                continue
+            text_low = text.lower()
+            if not any(k in text_low for k in ANNOUNCEMENT_KEYWORDS):
+                continue
+            mentioned_grades = re.findall(r"\b(?:(?:[5-9]|10|11)[A-Za-z](?:_FL)?|[QqKk](?:12|13))\b", text)
+            if mentioned_grades and not any(w in text_low for w in ("alle", "gesamte schule")):
+                if not any(_matches_grade(target_grade, g.upper()) for g in mentioned_grades):
+                    continue
+            ann_hash = hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+            results.append({
+                "date": day_date,
+                "stunde": "",
+                "klasse": "ALLE",
+                "kurs": "",
+                "fach": "",
+                "orig_fach": "",
+                "vertreter": "",
+                "orig_lehrer": "",
+                "raum": "",
+                "text": text,
+                "entfall": False,
+                "is_announcement": True,
+                "id": f"{day_date}_INFO_{ann_hash}",
+            })
+
+    for idx, (table, tbl_date) in enumerate(vplan_tables):
+        day_date = tbl_date or f"Tag {idx+1}"
         
         rows = table.find_all("tr")
         if not rows:
@@ -104,7 +149,7 @@ def parse_html(html_content, config):
                 
                 # Wenn kein spezieller Kurs matcht, aber es eine stufenweite Ankündigung ist
                 if not is_relevant and include_grade_wide:
-                    if not orig_fach and not fach and not info_text:
+                    if orig_fach in ("", "---") and fach in ("", "---"):
                         is_relevant = True
                         matched_course = "Stufe"
             else:

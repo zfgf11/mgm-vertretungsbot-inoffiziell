@@ -87,16 +87,17 @@ def fetch_vplan_html():
 
         # 1. Login-Seite aufrufen
         print("[*] Öffne Login...")
-        page.goto("https://www.michaeli-gymnasium.de/login", wait_until="networkidle")
+        page.goto("https://www.michaeli-gymnasium.de/login", wait_until="domcontentloaded")
 
         # 2. SAML Anmelden klicken
         submit_btn = page.locator("form[action*='login'] input[type='submit']")
         if submit_btn.count() == 0:
             submit_btn = page.locator("input[type='submit'][value*='Anmelden']")
+        submit_btn.first.wait_for(state="visible", timeout=20000)
         submit_btn.first.click()
 
         # 3. Microsoft SSO weiterleiten
-        page.wait_for_url(lambda u: "login.microsoftonline.com" in u, timeout=20000)
+        page.wait_for_url(lambda u: "login.microsoftonline.com" in u, timeout=20000, wait_until="domcontentloaded")
 
         # 4. E-Mail eingeben
         email_input = page.locator("input[type='email'], input[name='loginfmt']")
@@ -129,14 +130,17 @@ def fetch_vplan_html():
                 pass
 
         # 7. Warten auf Rückkehr zu Schulwebsite
-        page.wait_for_url(lambda u: u.startswith("https://www.michaeli-gymnasium.de"), timeout=30000)
-        page.wait_for_load_state("networkidle")
+        page.wait_for_url(lambda u: u.startswith("https://www.michaeli-gymnasium.de"), timeout=45000, wait_until="domcontentloaded")
         print("[+] Login erfolgreich!")
 
         # 8. Direkt Vertretungsplan aufrufen
         vplan_url = "https://www.michaeli-gymnasium.de/infos-und-termine/vertretungsplan"
         print(f"[*] Rufe Vertretungsplan ab ({vplan_url})...")
-        page.goto(vplan_url, wait_until="networkidle")
+        page.goto(vplan_url, wait_until="domcontentloaded")
+        try:
+            page.wait_for_selector("table.contenttable", timeout=15000)
+        except Exception:
+            pass
 
         html_content = page.content()
         browser.close()
@@ -165,6 +169,9 @@ def send_telegram(text):
 
 
 def format_entry(e):
+    if e.get("is_announcement"):
+        return f"📢 <b>MITTEILUNG | {e['date']}</b>\n💬 {e['text']}"
+
     if e["entfall"]:
         icon = "❌"
         status_line = "<b>ENTFALL</b>"
